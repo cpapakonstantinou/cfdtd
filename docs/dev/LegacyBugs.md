@@ -11,7 +11,7 @@ commits are in the history of the rework repository, tag `backup/driver-rework-b
 reworked code is in a different layout, so use them for the reasoning and the numbers, not as
 patches.
 
-Last updated 2026-11-21.
+Last updated 2026-11-30.
 
 ## Debugging the original program
 
@@ -64,6 +64,7 @@ top.
 | 18 | 1D simulation output | the last column reads past the 1D arrays |
 | 19 | Nonlinear H DFT of the XZ plane | written to the XY file name: one overwrites the other |
 | 20 | Memory release | the `*_NL != NULL` checks free the linear fields a second time |
+| 21 | Time step | dx = dy < dz takes dz, the largest cell: twice the stability limit, the fields go to NaN |
 
 Issues seen in the rework that are probably upstream but were not checked on `92ea34d` are listed
 at the end.
@@ -1170,6 +1171,65 @@ the other release helpers).
 Where it was fixed in the rework: the arrays became owning smart pointers (commit `77844aa`,
 2026-11-03), and the release of the state was rewritten on 2026-11-13 (`docs/dev/Roadmap.md` §7,
 "Fixed 2026-11-13").
+
+---
+
+## 21. Time step: the largest cell when dx = dy < dz
+
+### Description
+
+`setupSimulation` picks the smallest cell size for the time step with strict comparisons:
+
+```
+if (DX < DY && DX < DZ) ddd = DX;
+else if (DY < DX && DY < DZ) ddd = DY;
+else ddd = DZ;
+DT = cfl_coeff * ddd / C0;
+```
+
+When the two smallest sizes are equal, neither test holds and the last branch takes DZ, also when
+DZ is the largest. With dx = dy = d and dz = 2d, `cfl_coeff = 0.5` gives c dt = d, and
+c dt sqrt(1/dx^2 + 1/dy^2 + 1/dz^2) = 1.5, above the Yee limit of 1. dx = dz < dy is right by
+chance, DZ being the smallest; dy = dz < dx too.
+
+Physics: the scheme is unstable, the fields grow without bound and reach NaN. A 2 x 2 x 4 nm run of
+the rework, the same code, is NaN at step 1500.
+
+### Files and lines affected
+
+| File | Lines | What |
+|---|---|---|
+| `02_initialization/setupSimulation.cpp` | 704–726 | the strict comparisons and `DT = cfl_coeff * ddd / C0` |
+| `main.cpp` | 99 | `cfl_coeff = 0.5` |
+
+### gdb commands
+
+A run with `DX = DY = 2e-9`, `DZ = 4e-9`.
+
+```
+set pagination off
+break setupSimulation.cpp:726
+run
+printf "DX %g DY %g DZ %g ddd %g\n", DX, DY, DZ, ddd
+next
+printf "DT %g C0 %g\n", DT, C0
+continue
+```
+
+`ddd` is 4e-9 and DT 6.67e-18 s, above the limit 1 / (C0 sqrt(1/DX^2 + 1/DY^2 + 1/DZ^2)) =
+4.45e-18 s.
+
+### Recommended fix
+
+`ddd = std::min({DX, DY, DZ})`.
+
+### Files affected by the fix
+
+`02_initialization/setupSimulation.cpp`.
+
+Where it was fixed in the rework: `grid::time_step` in `inc/grid/lattice.h`, called by
+`app::set_time_step`, on 2026-11-30, with a check of `[grid] courant` against the Yee limit of the
+cells; `docs/dev/Roadmap.md` §7, "Fixed 2026-11-30".
 
 ---
 

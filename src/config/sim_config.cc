@@ -6,6 +6,7 @@
  *  detection, the resolved dump and the template all follow automatically.
  **/
 #include "config/sim_config.h"
+#include "grid/lattice.h"
 #include <stdexcept>
 #include "geometry/shapes.h"
 #include "sources/kinds.h"
@@ -15,6 +16,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cctype>
+#include <cstdio>
 #include <charconv>
 #include <cstdlib>
 #include <filesystem>
@@ -866,7 +868,13 @@ void validate_sim_config(const SimConfig& c)
 	require(g.dx > 0 && g.dy > 0 && g.dz > 0, "[grid] dx, dy, dz must be > 0");
 	require(g.pml_x >= 0 && g.pml_y >= 0 && g.pml_z >= 0, "[grid] pml_* must be >= 0");
 	require(g.time_steps > 0, "[grid] time_steps must be > 0");
-	require(g.courant > 0 && g.courant <= 1, "[grid] courant must be in (0, 1]");
+	if (g.dx > 0 && g.dy > 0 && g.dz > 0)
+	{
+		const double limit = fdtd::grid::courant_limit(g.dx, g.dy, g.dz);
+		char msg[160];
+		std::snprintf(msg, sizeof msg, "[grid] courant must be in (0, %.4f] for these cells, the Yee stability limit", limit);
+		require(g.courant > 0 && g.courant <= limit, msg);
+	}
 	require(c.parallel.ranks_x > 0 && c.parallel.ranks_y > 0 && c.parallel.ranks_z > 0, "[parallel] ranks_* must be >= 1");
 	require(c.run.checkpoint_count >= 1, "[run] checkpoint_count must be >= 1");
 	require(c.run.wallclock_limit_hours >= 0, "[run] wallclock_limit_hours must be >= 0");

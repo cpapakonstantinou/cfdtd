@@ -2,6 +2,7 @@
 // Unit tests for fdtd::config::Config, fdtd::config::SimConfig and the CLI layer, no MPI needed.
 #include "config/errors.h"
 #include "config/sim_config.h"
+#include "grid/lattice.h"
 
 #include <cmath>
 #include <cstdio>
@@ -373,6 +374,19 @@ int main()
 	CHECK(throws<fdtd::config::syntax_error>([] { load(BASIC, {"--set", "electrons.model=drude"}); }, "expected one of"));
 	CHECK(throws<fdtd::config::validation_error>([] { load(BASIC, {"--set", "model.electrons=gnor"}); }, "unknown key"));
 	CHECK(load(BASIC, {"--set", "temperature.model=two_temperature", "--set", "two_temperature.save_frames=true"}).two_temperature.save_frames);
+
+	// the time step: the smallest cell in every order, the Courant number up to the Yee limit
+	{
+		const double d = 2e-9;
+		const double cells[6][3] = {{d, d, 2 * d}, {d, 2 * d, d}, {2 * d, d, d}, {d, 2 * d, 2 * d}, {2 * d, d, 2 * d}, {2 * d, 2 * d, d}};
+		for (const auto& g : cells)
+			CHECK(fdtd::grid::time_step(0.5, g[0], g[1], g[2]) == 0.5 * d / fdtd::constants::C0);
+		CHECK(std::fabs(fdtd::grid::courant_limit(d, d, d) - 1 / std::sqrt(3.0)) < 1e-15);
+		CHECK(std::fabs(fdtd::grid::courant_limit(d, d, 2 * d) - 1 / std::sqrt(2.25)) < 1e-15);
+	}
+	CHECK(load(BASIC, {"--set", "grid.courant=0.66"}).grid.courant == 0.66); // 2, 2, 4 nm: limit 0.6667
+	CHECK(throws<fdtd::config::validation_error>([] { load(BASIC, {"--set", "grid.courant=0.67"}); }, "courant must be in (0, 0.6667]"));
+	CHECK(throws<fdtd::config::validation_error>([] { load(BASIC, {"--set", "grid.courant=0.6", "--set", "grid.dz=2e-9"}); }, "courant must be in (0, 0.5774]"));
 
 	// rank split planner
 	CHECK((fdtd::config::rank_starts("x", 52, 4, "", {16, 36}) == std::vector<int>{0, 13, 26, 39}));

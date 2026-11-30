@@ -9,8 +9,26 @@
 #ifndef FDTD_GRID_LATTICE_H
 #define FDTD_GRID_LATTICE_H
 
+#include "core/constants.h"
+
+#include <algorithm>
+#include <cmath>
+
 namespace fdtd::grid
 {
+/// the time step of a Courant number: dt = courant * d / c, d the smallest cell size
+inline double time_step(double courant, double dx, double dy, double dz)
+{
+	return courant * std::min({dx, dy, dz}) / fdtd::constants::C0;
+}
+
+/// the largest Courant number of time_step that keeps the Yee scheme stable,
+/// c dt sqrt(1/dx^2 + 1/dy^2 + 1/dz^2) <= 1: 1/sqrt(3) for cubic cells
+inline double courant_limit(double dx, double dy, double dz)
+{
+	return 1.0 / (std::min({dx, dy, dz}) * std::sqrt(1.0 / (dx * dx) + 1.0 / (dy * dy) + 1.0 / (dz * dz)));
+}
+
 struct Lattice
 {
 	int cells[3] = {};      ///< global cells along x, y, z, CPML included

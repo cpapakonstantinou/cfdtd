@@ -186,3 +186,14 @@ ParaView's X, Y and Z are the solver's x, y and z, with the run's cell size alon
 plane is a grid one point thick at its `position` along its normal, so the `XY`, `XZ` and `YZ`
 files of a run open together where they cut the domain, and over the volume outputs. The faces
 of the near-to-far box sit at 0 along their normal.
+
+## Movies without a display
+
+`tools/frames_movie.py RUN_DIR` renders the frames of one plane as an MP4 on the machine that ran
+the job: Python with `numpy`, `h5py` and `matplotlib`, and `ffmpeg` on the PATH or from the
+`imageio-ffmpeg` package; without either it writes PNG frames. The time of each frame comes from
+`resolved_config.ini`, the structure outline from `materials/`. `-q` picks a component or |E|,
+`-f` a range of frame numbers, `-c` a window of cells, `--band 3 -w <pump wavelength>` the third
+harmonic alone, over whole pulses. Frames are read one at a time, so memory does not grow with the
+run; `--band` holds the selected frames, about 15 bytes a cell and frame, so crop with `-c`. `-h`
+lists the options.

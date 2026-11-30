@@ -922,30 +922,9 @@ bool fdtd::app::material_state_intact()
 	return ok;
 }
 
-/// The cell-size reciprocals and the time step from the Courant factor and the smallest cell size.
+/// The time step from the Courant factor and the smallest cell size.
 void fdtd::app::set_time_step()
 {
 	fdtd::app::RunConfig &run_cfg = fdtd::app::edit_run_config(); // configure phase
-	double ddd;
-	if ((run_cfg.grid.dx != run_cfg.grid.dy) || (run_cfg.grid.dx != run_cfg.grid.dz) || (run_cfg.grid.dy != run_cfg.grid.dz))
-	{
-		if (run_cfg.grid.dx < run_cfg.grid.dy && run_cfg.grid.dx < run_cfg.grid.dz)
-		{
-			ddd = run_cfg.grid.dx;
-		}
-		else if (run_cfg.grid.dy < run_cfg.grid.dx && run_cfg.grid.dy < run_cfg.grid.dz)
-		{
-			ddd = run_cfg.grid.dy;
-		}
-		else
-		{
-			ddd = run_cfg.grid.dz;
-		}
-	}
-	else
-	{
-		ddd = run_cfg.grid.dx = run_cfg.grid.dy = run_cfg.grid.dz;
-	}
-
-	run_cfg.time.dt = run_cfg.time.cfl_coeff * ddd / C0;
+	run_cfg.time.dt = fdtd::grid::time_step(run_cfg.time.cfl_coeff, run_cfg.grid.dx, run_cfg.grid.dy, run_cfg.grid.dz);
 }

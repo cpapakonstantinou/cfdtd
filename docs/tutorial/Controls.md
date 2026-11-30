@@ -57,6 +57,8 @@ time_steps = 8000
   `[geometry]` meet at `origin_y`.
 - `periodic_x`, `periodic_z` make those faces periodic; set the PML of a periodic axis to 0.
 - `courant` (default 0.5) fixes the time step, `dt = courant * d / c` with `d` the smallest cell size.
+  It may go up to the Yee stability limit of the cells, `1 / (d * sqrt(1/dx^2 + 1/dy^2 + 1/dz^2))`:
+  0.5774 for cubic cells; `fdtd check` rejects a larger value.
 - `staircase = true` assigns one material per cell instead of one per field component.
 
 `[parallel] ranks_x`, `ranks_y`, `ranks_z` split the domain; their product is the number of MPI
