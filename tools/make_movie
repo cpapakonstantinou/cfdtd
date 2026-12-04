@@ -1,0 +1,311 @@
+#!/usr/bin/env python3
+"""Render the time-domain frames of a run as a video, without a display.
+
+frames_movie.py RUN_DIR [-p PLANE[,PLANE...]] [-q QUANTITY] [-f FIRST:LAST[:STEP]] [-c A0:A1,B0:B1]...
+                       [--band ORDER -w WAVELENGTH] [--clip PERCENT | --limit V_M] [--log]
+                       [--no-outline] [--fps N] [--width PX] [-o FILE]
+
+RUN_DIR is the -o directory of `fdtd simulate`: the frames are read from frames/Efield_<PLANE>_*.h5,
+the time step and the frame periods from resolved_config.ini, the structure outlines from
+materials/MaterialIndex_<PLANE>.h5. Several planes are drawn side by side, at the steps they all
+have, on one colour scale. Frames are read one at a time, except with --band, which holds the
+selected frames in memory. Writes an MP4 with ffmpeg, from the PATH or the imageio-ffmpeg package,
+else a folder of PNG frames.
+"""
+import argparse
+import configparser
+import glob
+import math
+import os
+import re
+import shutil
+import subprocess
+import sys
+
+import h5py
+import numpy as np
+
+try:
+    import scipy.fft as fft  # single precision transforms of single precision frames
+except ImportError:
+    fft = np.fft
+
+import matplotlib
+
+matplotlib.use("Agg")
+import matplotlib.pyplot as plt  # noqa: E402
+
+EP0 = 8.85418781762e-12
+MU0 = 1.2566370614e-06
+C0 = 1.0 / math.sqrt(EP0 * MU0)  # the solver's c, core/constants.h
+PLANES = ("XY", "XZ", "YZ")
+
+
+def parse_args():
+    a = argparse.ArgumentParser(prog="frames_movie.py", usage=__doc__.split("\n\n")[1], description=__doc__.split("\n\n")[2],
+                                add_help=False)
+    a.add_argument("run", metavar="RUN_DIR", help="the -o directory of the run")
+    a.add_argument("-p", "--plane", metavar="PLANE[,PLANE...]", default="XZ", help="XY, XZ or YZ, a comma list for panels side by side, default XZ")
+    a.add_argument("-q", "--quantity", metavar="QUANTITY", default="norm", choices=["x", "y", "z", "norm"], help="x, y, z or norm, default norm")
+    a.add_argument("-f", "--frames", metavar="FIRST:LAST[:STEP]", default=None, help="frame numbers of the first plane, inclusive, default all")
+    a.add_argument("-c", "--crop", metavar="A0:A1,B0:B1", action="append", default=[],
+                   help="cells along the plane's first and second axis; once for every plane, or once per plane in order")
+    a.add_argument("--band", metavar="ORDER", type=int, default=0, help="keep only harmonic ORDER of the pump: 1 the pump, 3 the THG; over whole pulses")
+    a.add_argument("-w", "--wavelength", metavar="WAVELENGTH", type=float, default=None, help="pump wavelength [m], with --band")
+    a.add_argument("--clip", metavar="PERCENT", type=float, default=99.9, help="colour limit: the largest per-frame percentile of |value|, default 99.9")
+    a.add_argument("--limit", metavar="V_M", type=float, default=None, help="colour limit [V/m], instead of --clip")
+    a.add_argument("--log", action="store_true", help="logarithmic colours, |E| only, 3 decades")
+    a.add_argument("--no-outline", action="store_true", help="no structure outline")
+    a.add_argument("--fps", metavar="N", type=int, default=25, help="default 25")
+    a.add_argument("--width", metavar="PX", type=int, default=1200, help="video width [px], default 1200")
+    a.add_argument("-o", "--output", metavar="FILE", default=None, help="default RUN_DIR/movies/E<QUANTITY>_<PLANES>[_h<ORDER>].mp4")
+    a.add_argument("-h", "--help", action="help", help="this help")
+    o = a.parse_args()
+    o.planes = [p.strip().upper() for p in o.plane.split(",") if p.strip()]
+    for p in o.planes:
+        if p not in PLANES:
+            a.error(f"-p: {p} is not one of {', '.join(PLANES)}")
+    if len(set(o.planes)) != len(o.planes):
+        a.error("-p: a plane is listed twice")
+    if len(o.crop) > 1 and len(o.crop) != len(o.planes):
+        a.error(f"-c: {len(o.crop)} crops for {len(o.planes)} planes")
+    if o.band and o.wavelength is None:
+        a.error("--band needs --wavelength")
+    if o.log and o.quantity != "norm":
+        a.error("--log needs -q norm")
+    return o
+
+
+def run_timing(run):
+    """dt [s], the cell sizes [m] and the parsed configuration of the run."""
+    path = os.path.join(run, "resolved_config.ini")
+    cfg = configparser.ConfigParser(strict=False, inline_comment_prefixes=(";", "#"), interpolation=None)
+    if not cfg.read(path):
+        sys.exit(f"frames_movie: no {path}")
+    grid = cfg["grid"]
+    cells = {a: float(grid[f"d{a}"]) for a in "xyz"}
+    dt = float(grid["courant"]) * min(cells.values()) / C0
+    return dt, cells, cfg
+
+
+def frame_period(cfg, plane):
+    period = int(cfg["output"][f"frames_{plane.lower()}"])
+    if period <= 0:
+        sys.exit(f"frames_movie: frames_{plane.lower()} is off in resolved_config.ini")
+    return period
+
+
+def frame_files(run, plane):
+    """Frame number to file of one plane."""
+    pattern = os.path.join(run, "frames", f"Efield_{plane}_*.h5")
+    found = {}
+    for path in glob.glob(pattern):
+        m = re.search(r"_(\d+)\.h5$", path)
+        if m:
+            found[int(m.group(1))] = path
+    if not found:
+        sys.exit(f"frames_movie: no {pattern}")
+    return found
+
+
+def selected(numbers, selection):
+    """The frame numbers of a FIRST:LAST[:STEP] selection."""
+    if not selection:
+        return set(numbers)
+    parts = [int(p) if p else None for p in selection.split(":")]
+    first = parts[0] if parts[0] is not None else min(numbers)
+    last = parts[1] if len(parts) > 1 and parts[1] is not None else max(numbers)
+    step = parts[2] if len(parts) > 2 and parts[2] else 1
+    return set(range(first, last + 1, step)) & set(numbers)
+
+
+def crop_slices(crop):
+    if not crop:
+        return (slice(None), slice(None))
+    a, b = crop.split(",")
+    sa = slice(*[int(v) for v in a.split(":")])
+    sb = slice(*[int(v) for v in b.split(":")])
+    return (sb, sa)  # arrays are [second axis][first axis]
+
+
+def read(path, quantity, window):
+    with h5py.File(path, "r") as f:
+        if quantity == "norm":
+            s = sum(np.square(f[c][window].astype(np.float64)) for c in "xyz")
+            return np.sqrt(s).astype(np.float32)
+        return f[quantity][window].astype(np.float32)
+
+
+def band_pass(paths, quantity, window, sample_time, pump, order):
+    """Every pixel's trace filtered to a Gaussian band of half width 0.3 f around order f, f the pump
+    frequency [Hz]; |E| is the norm of the filtered components. The traces should start and end near
+    zero: the FFT joins their ends."""
+    centre = order * pump
+    nyquist = 0.5 / sample_time
+    if centre > 0.8 * nyquist:
+        sys.exit(f"frames_movie: {centre:.3e} Hz is above 0.8 of the frame Nyquist {nyquist:.3e} Hz, write frames more often")
+    f = np.fft.rfftfreq(len(paths), sample_time)
+    gain = np.exp(-0.5 * ((f - centre) / (0.3 * pump)) ** 2)[:, None, None]
+    total = None
+    for c in ("xyz" if quantity == "norm" else quantity):
+        stack = np.stack([read(p, c, window) for p in paths])
+        spectrum = fft.rfft(stack, axis=0)
+        del stack
+        spectrum *= gain.astype(spectrum.real.dtype)
+        filtered = fft.irfft(spectrum, n=len(paths), axis=0).astype(np.float32, copy=False)
+        del spectrum
+        if quantity != "norm":
+            return filtered
+        total = np.square(filtered) if total is None else total + np.square(filtered)
+    return np.sqrt(total)
+
+
+def outlines(run, plane, window):
+    """One mask per material other than the host, the most common one, on any Yee component."""
+    path = os.path.join(run, "materials", f"MaterialIndex_{plane}.h5")
+    if not os.path.exists(path):
+        return []
+    with h5py.File(path, "r") as f:
+        m = np.stack([f[c][window] for c in "xyz"])
+    values, counts = np.unique(m, return_counts=True)
+    host = values[counts.argmax()]
+    return [(m == v).any(axis=0).astype(np.float32) for v in values if v != host]
+
+
+class Panel:
+    """One plane: its frames at the movie's steps, its window and its place in the domain."""
+
+    def __init__(self, run, plane, files, steps, crop, cells):
+        self.plane = plane
+        self.paths = [files[s] for s in steps]
+        self.window = crop_slices(crop)
+        self.a, self.b = plane[0].lower(), plane[1].lower()
+        self.normal = ({"x", "y", "z"} - {self.a, self.b}).pop()
+        with h5py.File(self.paths[0], "r") as f:
+            self.position = int(f.attrs["position"][0]) * cells[self.normal]
+            rows, cols = f["x"][self.window].shape
+        a0 = (self.window[1].start or 0) * cells[self.a]
+        b0 = (self.window[0].start or 0) * cells[self.b]
+        self.extent = [a0 * 1e9, (a0 + cols * cells[self.a]) * 1e9, b0 * 1e9, (b0 + rows * cells[self.b]) * 1e9]
+        self.data = None
+
+    def frames(self, quantity):
+        if self.data is not None:
+            return iter(self.data)
+        return (read(p, quantity, self.window) for p in self.paths)
+
+    def ratio(self):
+        return (self.extent[1] - self.extent[0]) / (self.extent[3] - self.extent[2])
+
+
+def ffmpeg_path():
+    exe = shutil.which("ffmpeg")
+    if exe:
+        return exe
+    try:
+        import imageio_ffmpeg
+
+        return imageio_ffmpeg.get_ffmpeg_exe()
+    except ImportError:
+        return None
+
+
+def main():
+    o = parse_args()
+    dt, cells, cfg = run_timing(o.run)
+
+    # the steps of the movie: those every plane has, within the selection of the first plane
+    files = {}
+    for p in o.planes:
+        period = frame_period(cfg, p)
+        files[p] = {n * period: path for n, path in frame_files(o.run, p).items()}
+    first_period = frame_period(cfg, o.planes[0])
+    numbers = [s // first_period for s in files[o.planes[0]]]
+    steps = {n * first_period for n in selected(numbers, o.frames)}
+    for p in o.planes[1:]:
+        steps &= set(files[p])
+    steps = sorted(steps)
+    if not steps:
+        sys.exit("frames_movie: no step with a frame of every plane" + (f" in {o.frames}" if o.frames else ""))
+
+    crops = o.crop if len(o.crop) > 1 else o.crop * len(o.planes) or [None] * len(o.planes)
+    panels = [Panel(o.run, p, files[p], steps, c, cells) for p, c in zip(o.planes, crops)]
+
+    if o.band:
+        spacing = np.diff(steps)
+        if len(steps) < 2 or (spacing != spacing[0]).any():
+            sys.exit("frames_movie: --band needs evenly spaced frames")
+        for panel in panels:
+            panel.data = band_pass(panel.paths, o.quantity, panel.window, spacing[0] * dt, C0 / o.wavelength, o.band)
+
+    if o.limit is not None:
+        limit = o.limit
+    else:
+        limit = max(float(np.percentile(np.abs(frame), o.clip)) for panel in panels for frame in panel.frames(o.quantity)) or 1.0
+    if o.quantity == "norm":
+        cmap = "jet"
+        norm = matplotlib.colors.LogNorm(limit * 1e-3, limit) if o.log else matplotlib.colors.Normalize(0, limit)
+        label = "|E| [V/m]"
+    else:
+        cmap = "RdBu_r"
+        norm = matplotlib.colors.Normalize(-limit, limit)
+        label = f"E{o.quantity} [V/m]"
+    if o.band:
+        label += f", harmonic {o.band}"
+    shown = (lambda v: np.clip(v, limit * 1e-3, None)) if o.log else (lambda v: v)  # noqa: E731
+
+    # panels of equal height side by side, one colour bar
+    dpi = 100
+    ratios = [panel.ratio() for panel in panels]
+    panel_height = 0.8 * o.width / sum(ratios)
+    fig, axes = plt.subplots(1, len(panels), figsize=(o.width / dpi, max(panel_height + 110, 300) / dpi), dpi=dpi,
+                             gridspec_kw={"width_ratios": ratios}, squeeze=False, layout="constrained")
+    images = []
+    streams = [panel.frames(o.quantity) for panel in panels]
+    firsts = [next(s) for s in streams]
+    for ax, panel, frame in zip(axes[0], panels, firsts):
+        images.append(ax.imshow(shown(frame), origin="lower", extent=panel.extent, cmap=cmap, norm=norm, interpolation="nearest"))
+        ax.set_xlabel(f"{panel.a} [nm]")
+        ax.set_ylabel(f"{panel.b} [nm]")
+        ax.set_title(f"{panel.plane}, {panel.normal} = {panel.position * 1e9:.0f} nm", fontsize="medium")
+        if not o.no_outline:
+            for mask in outlines(o.run, panel.plane, panel.window):
+                if mask.any() and not mask.all():
+                    ax.contour(mask, levels=[0.5], colors="w" if o.quantity == "norm" else "k", linewidths=0.6, extent=panel.extent, origin="lower")
+    fig.colorbar(images[0], ax=axes[0].tolist(), label=label)
+    title = fig.suptitle("")
+    fig.canvas.draw()
+    fig.set_layout_engine("none")  # the layout of the first frame for every frame
+    w, h = fig.canvas.get_width_height()
+
+    stem = f"E{o.quantity}_{'_'.join(o.planes)}" + (f"_h{o.band}" if o.band else "")
+    out = o.output or os.path.join(o.run, "movies", stem + ".mp4")
+    os.makedirs(os.path.dirname(os.path.abspath(out)), exist_ok=True)
+    exe = ffmpeg_path()
+    if exe:
+        cmd = [exe, "-y", "-loglevel", "error", "-f", "rawvideo", "-pix_fmt", "rgba", "-s", f"{w}x{h}", "-r", str(o.fps), "-i", "-",
+               "-vf", "pad=ceil(iw/2)*2:ceil(ih/2)*2", "-c:v", "libx264", "-pix_fmt", "yuv420p", "-crf", "18", out]
+        sink = subprocess.Popen(cmd, stdin=subprocess.PIPE)
+    else:
+        out = os.path.splitext(out)[0]
+        os.makedirs(out, exist_ok=True)
+
+    for n, step in enumerate(steps):
+        frames = firsts if n == 0 else [next(s) for s in streams]
+        for image, frame in zip(images, frames):
+            image.set_data(shown(frame))
+        title.set_text(f"step {step}   t = {step * dt * 1e15:.2f} fs")
+        fig.canvas.draw()
+        if exe:
+            sink.stdin.write(fig.canvas.buffer_rgba().tobytes())
+        else:
+            fig.savefig(os.path.join(out, f"{n:05d}.png"), dpi=dpi)
+    if exe:
+        sink.stdin.close()
+        if sink.wait() != 0:
+            sys.exit("frames_movie: ffmpeg failed")
+    print(f"movie: file,planes,frames,limit_v_m\nmovie: {out},{'+'.join(o.planes)},{len(steps)},{limit:.4e}")
+
+
+if __name__ == "__main__":
+    main()
